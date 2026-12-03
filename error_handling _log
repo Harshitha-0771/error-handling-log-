@@ -1,0 +1,84 @@
+-- =====================================================
+-- Reusable APEX Error Handling Framework
+-- Author : <your name>
+-- Date   : 03-Dec-2026
+-- Usage  : Run once in the schema, then set
+--          Application Definition > Error Handling Function
+--          to app_error_handler
+-- =====================================================
+
+-- 1. Log table
+CREATE TABLE app_error_log (
+  log_id            NUMBER GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  error_ref         VARCHAR2(30),
+  app_id            NUMBER,
+  page_id           NUMBER,
+  app_user          VARCHAR2(255),
+  error_message     VARCHAR2(4000),
+  technical_message VARCHAR2(4000),
+  error_backtrace   CLOB,
+  created_on        DATE DEFAULT SYSDATE
+);
+/
+
+-- 2. Procedure that saves the error (autonomous, so it survives rollback)
+CREATE OR REPLACE PROCEDURE log_app_error (
+  p_ref       IN VARCHAR2,
+  p_message   IN VARCHAR2,
+  p_technical IN VARCHAR2,
+  p_backtrace IN CLOB
+) IS
+  PRAGMA AUTONOMOUS_TRANSACTION;
+BEGIN
+  INSERT INTO app_error_log
+    (error_ref, app_id, page_id, app_user,
+     error_message, technical_message, error_backtrace)
+  VALUES
+    (p_ref, V('APP_ID'), V('APP_PAGE_ID'), V('APP_USER'),
+     SUBSTR(p_message, 1, 4000), SUBSTR(p_technical, 1, 4000), p_backtrace);
+  COMMIT;
+END;
+/
+
+-- 3. Error handling function (set this in Application Definition)
+CREATE OR REPLACE FUNCTION app_error_handler (
+  p_error IN apex_error.t_error
+) RETURN apex_error.t_error_result IS
+  l_result apex_error.t_error_result;
+  l_ref    VARCHAR2(30);
+BEGIN
+  l_result := apex_error.init_error_result(p_error => p_error);
+
+  IF p_error.ora_sqlcode IN (-1, -2290, -2291, -2292, -1400) THEN
+    -- Common database errors: simple messages
+    l_result.message := CASE p_error.ora_sqlcode
+      WHEN -1    THEN 'This record already exists.'
+      WHEN -2292 THEN 'Cannot delete. Other records depend on this one.'
+      WHEN -1400 THEN 'A required value is missing.'
+      ELSE 'This change is not allowed because it breaks a data rule.'
+    END;
+    l_result.additional_info := NULL;
+
+  ELSIF p_error.ora_sqlcode BETWEEN -20999 AND -20000 THEN
+    -- Errors raised on purpose with RAISE_APPLICATION_ERROR: shown as written
+    NULL;
+
+  ELSIF p_error.is_internal_error
+     OR p_error.ora_sqlcode IS NOT NULL THEN
+    -- Unexpected errors: log and show a friendly message with a reference
+    l_ref := 'ERR-' || TO_CHAR(SYSTIMESTAMP, 'YYMMDDHH24MISSFF2');
+
+    log_app_error(
+      p_ref       => l_ref,
+      p_message   => p_error.message,
+      p_technical => p_error.ora_sqlerrm,
+      p_backtrace => p_error.error_backtrace
+    );
+
+    l_result.message         := 'Something went wrong. Please contact support and quote reference: ' || l_ref;
+    l_result.additional_info := NULL;
+  END IF;
+
+  RETURN l_result;
+END;
+/
